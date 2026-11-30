@@ -450,3 +450,143 @@ async def test_run_async_does_not_treat_cancelled_task_as_success() -> None:
     assert pipeline.last_report is not None
     assert pipeline.last_report.status == "failed"
     assert pipeline.last_report.tasks[0].status == "skipped"
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize("failing_task", ["sink", "config"])
+def test_pipeline_report_has_no_pending_tasks_after_failure(
+    use_async: bool,
+    failing_task: str,
+) -> None:
+    pipeline = Pipeline()
+
+    @task(batch=True)
+    def extract() -> Iterator[Batch]:
+        yield [{"value": 1}]
+
+    @task
+    def config() -> None:
+        if failing_task == "config":
+            raise ValueError("broken")
+
+    @task(depends_on=("extract", "config"))
+    def sink(batches: Iterable[Batch], _config: None) -> None:
+        raise ValueError("broken")
+
+    pipeline.add(extract)
+    pipeline.add(config)
+    pipeline.add(sink)
+
+    with pytest.raises(ValueError, match="broken"):
+        if use_async:
+            asyncio.run(pipeline.run_async())
+        else:
+            pipeline.run()
+
+    assert pipeline.last_report is not None
+    statuses = {report.name: report.status for report in pipeline.last_report.tasks}
+    assert statuses["extract"] == "skipped"
+    assert statuses[failing_task] == "failed"
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+def test_pipeline_clears_previous_report_when_graph_is_invalid(
+    use_async: bool,
+) -> None:
+    pipeline = Pipeline()
+
+    @task
+    def extract() -> int:
+        return 1
+
+    @task(depends_on=("missing",))
+    def broken(value: int) -> int:
+        return value
+
+    pipeline.add(extract)
+    pipeline.run()
+    pipeline.add(broken)
+
+    with pytest.raises(ValueError, match="unknown job"):
+        if use_async:
+            asyncio.run(pipeline.run_async())
+        else:
+            pipeline.run()
+
+    assert pipeline.last_report is None
+
+
+def test_sync_run_leaves_no_unfinished_tasks_after_interrupt() -> None:
+    pipeline = Pipeline()
+
+    @task
+    def interrupt() -> None:
+        raise KeyboardInterrupt
+
+    @task(depends_on=("interrupt",))
+    def dependent(_value: None) -> None:
+        pytest.fail("dependent task must not run")
+
+    pipeline.add(interrupt)
+    pipeline.add(dependent)
+
+    with pytest.raises(KeyboardInterrupt):
+        pipeline.run()
+
+    assert pipeline.last_report is not None
+    assert [report.status for report in pipeline.last_report.tasks] == [
+        "skipped",
+        "skipped",
+    ]
+
+
+def test_unconsumed_stream_error_keeps_swallowed_stream_failure() -> None:
+    pipeline = Pipeline()
+
+    @task(batch=True)
+    def extract() -> Iterator[Batch]:
+        raise KeyError("source failed")
+        yield []
+
+    @task(depends_on=("extract",))
+    def swallow(batches: Iterable[Batch]) -> None:
+        with pytest.raises(KeyError):
+            list(batches)
+
+    pipeline.add(extract)
+    pipeline.add(swallow)
+
+    with pytest.raises(RuntimeError, match="source failed"):
+        pipeline.run()
+
+
+@pytest.mark.asyncio
+async def test_run_async_reports_cancellation_while_stream_runs_in_thread() -> None:
+    pipeline = Pipeline()
+    reading = threading.Event()
+    release = threading.Event()
+
+    @task(batch=True)
+    def extract() -> Iterator[Batch]:
+        reading.set()
+        release.wait(timeout=5)
+        yield [{"value": 1}]
+
+    @task(depends_on=("extract",))
+    async def sink(batches: Iterable[Batch]) -> list[Batch]:
+        return await asyncio.to_thread(list, batches)
+
+    pipeline.add(extract)
+    pipeline.add(sink)
+    execution = asyncio.create_task(pipeline.run_async())
+    try:
+        assert await asyncio.to_thread(reading.wait, 5)
+        execution.cancel()
+        # Closing a stream that is running in another thread raises ValueError.
+        with pytest.raises(asyncio.CancelledError):
+            await execution
+    finally:
+        release.set()
+
+    assert pipeline.last_report is not None
+    assert pipeline.last_report.status == "failed"

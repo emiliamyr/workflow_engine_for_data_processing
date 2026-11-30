@@ -5,7 +5,8 @@ import asyncio
 import importlib.util
 import logging
 import sys
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 from types import ModuleType
 
@@ -14,13 +15,18 @@ from workflow_engine import Pipeline
 logger = logging.getLogger(__name__)
 
 
-def _load_pipeline(path: Path) -> Pipeline:
+@contextmanager
+def _loaded_pipeline(path: Path) -> Iterator[Pipeline]:
     """Load a pipeline returned by a workflow module's ``build_pipeline``.
+
+    The workflow module stays importable, and its directory stays on
+    ``sys.path``, until the context exits. This lets ``build_pipeline()`` and
+    running tasks import sibling modules or pickle module-level objects.
 
     Args:
         path: Python file containing a ``build_pipeline()`` function.
 
-    Returns:
+    Yields:
         The pipeline built by the workflow module.
     """
     workflow_path = path.resolve()
@@ -33,24 +39,27 @@ def _load_pipeline(path: Path) -> Pipeline:
         raise ImportError(f"could not load workflow file: {workflow_path}")
 
     module: ModuleType = importlib.util.module_from_spec(spec)
+    workflow_directory = str(workflow_path.parent)
     sys.modules[module_name] = module
-    sys.path.insert(0, str(workflow_path.parent))
+    sys.path.insert(0, workflow_directory)
     try:
         spec.loader.exec_module(module)
+
+        build_pipeline = getattr(module, "build_pipeline", None)
+        if not callable(build_pipeline):
+            raise AttributeError(
+                f"workflow module must define build_pipeline(): {workflow_path}",
+            )
+
+        pipeline = build_pipeline()
+        if not isinstance(pipeline, Pipeline):
+            raise TypeError("build_pipeline() must return a Pipeline")
+        yield pipeline
     finally:
-        sys.path.pop(0)
+        # The workflow may have changed sys.path, so remove our entry by value.
+        if workflow_directory in sys.path:
+            sys.path.remove(workflow_directory)
         sys.modules.pop(module_name, None)
-
-    build_pipeline = getattr(module, "build_pipeline", None)
-    if not callable(build_pipeline):
-        raise AttributeError(
-            f"workflow module must define build_pipeline(): {workflow_path}",
-        )
-
-    pipeline = build_pipeline()
-    if not isinstance(pipeline, Pipeline):
-        raise TypeError("build_pipeline() must return a Pipeline")
-    return pipeline
 
 
 def _print_graph(pipeline: Pipeline) -> None:
@@ -81,6 +90,28 @@ def _print_report(pipeline: Pipeline) -> None:
         print(f"  {task.status}: {task.name} ({duration})")
         if task.error:
             print(f"    {task.error}")
+
+
+def _run_pipeline(pipeline: Pipeline) -> int:
+    """Run a pipeline, print its report, and return the process exit code."""
+    try:
+        asyncio.run(pipeline.run_async())
+    except KeyboardInterrupt:
+        logger.error("Workflow execution was interrupted")
+        exit_code = 130
+    except asyncio.CancelledError:
+        logger.error("Workflow execution was cancelled")
+        exit_code = 1
+    except Exception:
+        logger.exception("Workflow execution failed")
+        exit_code = 1
+    else:
+        exit_code = 0
+
+    # There is no report if the pipeline was interrupted before it started.
+    if pipeline.last_report is not None:
+        _print_report(pipeline)
+    return exit_code
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -115,24 +146,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
 
     try:
-        pipeline = _load_pipeline(args.workflow)
-        _print_graph(pipeline)
-        if args.command == "graph":
-            return 0
-
-        try:
-            asyncio.run(pipeline.run_async())
-        except asyncio.CancelledError:
-            logger.error("Workflow execution was cancelled")
-            _print_report(pipeline)
-            return 1
-        except Exception:
-            logger.exception("Workflow execution failed")
-            _print_report(pipeline)
-            return 1
-
-        _print_report(pipeline)
-        return 0
+        with _loaded_pipeline(args.workflow) as pipeline:
+            _print_graph(pipeline)
+            if args.command == "graph":
+                return 0
+            return _run_pipeline(pipeline)
     except Exception:
         logger.exception("Could not prepare workflow")
         return 2

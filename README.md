@@ -120,6 +120,18 @@ pipeline and per-task status and duration. Independent tasks run concurrently;
 dependent tasks wait for their prerequisites. The `graph` command prints
 dependencies without running the workflow.
 
+The exit code is `0` on success, `1` when execution fails or is cancelled, `2`
+when the workflow cannot be loaded or its graph is invalid, and `130` after
+Ctrl+C. Ctrl+C takes effect at the next `await`, so a long synchronous task is
+not stopped by the first key press.
+
+The notebooks in `examples/` (a tutorial in Polish and English, and an English
+presentation) need Jupyter, which is not a project dependency:
+
+```bash
+uv run --with jupyter jupyter lab examples
+```
+
 The CI checks can be run locally with:
 
 ```bash
@@ -213,7 +225,8 @@ Pipeline.run_async()` runs independent async tasks concurrently while preserving
 dependency order. Synchronous task functions run inline on the event loop, so
 they should not perform blocking work. After either method finishes,
 `pipeline.last_report` contains the pipeline status and each task's status,
-duration, and error (if any). `pipeline.dependency_graph()` returns each task's
+duration, and error (if any). If the graph is invalid, no task runs and
+`last_report` is `None`. `pipeline.dependency_graph()` returns each task's
 direct prerequisites.
 
 ```python
@@ -257,6 +270,18 @@ input batch. A regular downstream task can consume the resulting
 must be fully consumed during the run, preventing implicit fan-out or
 materialization. Batch task functions are synchronous and can be used with
 either `run()` or `run_async()`.
+
+Keep these limitations in mind:
+
+- The result of a batch task in `results` is an already consumed stream. Use the
+  result of the downstream sink instead.
+- A sink that combines two streams should use `zip(left, right, strict=True)`.
+  Plain `zip()` stops without exhausting the second stream, even when both have
+  the same length, and the run fails.
+- An incomplete stream is detected after the tasks have run. Files or database
+  rows already written by a sink are not rolled back.
+- Durations of batch tasks and sinks include time spent in upstream stages, so
+  they must not be summed.
 
 Run the example with:
 

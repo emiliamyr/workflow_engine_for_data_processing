@@ -137,6 +137,79 @@ def test_cli_rejects_builder_returning_non_pipeline(
     assert "build_pipeline() must return a Pipeline" in caplog.text
 
 
+def test_cli_keeps_workflow_importable_while_building_and_running(
+    tmp_path: Path,
+    capsys,
+) -> None:
+    (tmp_path / "cli_sibling_helper.py").write_text("VALUE = 5\n", encoding="utf-8")
+    workflow = tmp_path / "workflow.py"
+    workflow.write_text(
+        """\
+import pickle
+from dataclasses import dataclass
+
+from workflow_engine import Pipeline, task
+
+@dataclass
+class Row:
+    value: int
+
+@task
+def load():
+    from cli_sibling_helper import VALUE
+
+    return pickle.loads(pickle.dumps(Row(VALUE)))
+
+def build_pipeline():
+    import cli_sibling_helper
+
+    pipeline = Pipeline()
+    pipeline.add(load)
+    return pipeline
+""",
+        encoding="utf-8",
+    )
+    path_before = list(sys.path)
+
+    try:
+        assert main(["run", str(workflow)]) == 0
+    finally:
+        sys.modules.pop("cli_sibling_helper", None)
+
+    assert "succeeded: load" in capsys.readouterr().out
+    assert sys.path == path_before
+    assert "_workflow_engine_workflow_workflow" not in sys.modules
+
+
+def test_cli_reports_interrupted_execution(
+    tmp_path: Path,
+    capsys,
+    caplog,
+) -> None:
+    workflow = tmp_path / "workflow.py"
+    workflow.write_text(
+        """\
+from workflow_engine import Pipeline, task
+
+@task
+def interrupt():
+    raise KeyboardInterrupt
+
+def build_pipeline():
+    pipeline = Pipeline()
+    pipeline.add(interrupt)
+    return pipeline
+""",
+        encoding="utf-8",
+    )
+
+    with caplog.at_level(logging.INFO):
+        assert main(["run", str(workflow)]) == 130
+
+    assert "Pipeline failed" in capsys.readouterr().out
+    assert "Workflow execution was interrupted" in caplog.text
+
+
 def test_module_entrypoint_runs_cli(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

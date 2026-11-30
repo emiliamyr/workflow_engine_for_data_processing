@@ -22,7 +22,12 @@ PipelineStatus = Literal["succeeded", "failed"]
 
 @dataclass(frozen=True, slots=True)
 class TaskReport:
-    """Execution status and timing for one workflow task."""
+    """Execution status and timing for one workflow task.
+
+    For batch tasks and for tasks consuming a batch stream, the duration is
+    inclusive: it contains the time spent pulling batches from upstream stages.
+    Task durations therefore must not be summed.
+    """
 
     name: str
     status: TaskStatus
@@ -84,8 +89,10 @@ class Pipeline:
         """Execute jobs sequentially in dependency order.
 
         Returns:
-            Results keyed by job name.
+            Results keyed by job name. The result of a batch job is its stream,
+            which has already been consumed when this method returns.
         """
+        self.last_report = None
         execution_order = self._execution_order()
         states = {name: _TaskState() for name in execution_order}
         results: dict[str, object] = {}
@@ -136,13 +143,10 @@ class Pipeline:
             self._ensure_batch_streams_consumed(states)
             status = "succeeded"
             return results
-        except Exception:
-            self._close_batch_streams(results)
-            for state in states.values():
-                if state.status == "pending":
-                    state.status = "skipped"
-            raise
         finally:
+            if status == "failed":
+                self._close_batch_streams(results)
+                self._skip_unfinished(states)
             self.last_report = self._make_report(
                 status,
                 time.perf_counter() - started_at,
@@ -156,13 +160,16 @@ class Pipeline:
         functions run inline on the event loop.
 
         Returns:
-            Results keyed by job name.
+            Results keyed by job name. The result of a batch job is its stream,
+            which has already been consumed when this method returns.
         """
+        self.last_report = None
         execution_order = self._execution_order()
         states = {name: _TaskState() for name in execution_order}
         results: dict[str, object] = {}
         started_at = time.perf_counter()
         status: PipelineStatus = "failed"
+        interruption_error: str | None = None
         executions: dict[str, asyncio.Task[object]] = {}
 
         async def execute(name: str) -> object:
@@ -235,21 +242,28 @@ class Pipeline:
             status = "succeeded"
             return results
         except asyncio.CancelledError:
-            self._close_batch_streams(results)
-            for state in states.values():
-                if state.status in ("pending", "running"):
-                    state.status = "skipped"
-                    state.error = "Pipeline execution was cancelled."
-            raise
-        except Exception:
-            self._close_batch_streams(results)
+            interruption_error = "Pipeline execution was cancelled."
             raise
         finally:
+            if status == "failed":
+                self._close_batch_streams(results)
+                self._skip_unfinished(states, interruption_error)
             self.last_report = self._make_report(
                 status,
                 time.perf_counter() - started_at,
                 states,
             )
+
+    @staticmethod
+    def _skip_unfinished(
+        states: dict[str, _TaskState],
+        error: str | None = None,
+    ) -> None:
+        """Mark tasks without a final status as skipped."""
+        for state in states.values():
+            if state.status in ("pending", "running"):
+                state.status = "skipped"
+                state.error = error
 
     @staticmethod
     async def _execute_async_job(job: Task, *args: object) -> object:
@@ -380,7 +394,12 @@ class Pipeline:
             if state.status in ("pending", "running"):
                 state.status = "failed"
                 state.error = "Batch stream was not fully consumed."
-        names = ", ".join(unconsumed)
+        names = ", ".join(
+            f"{name} ({states[name].error})"
+            if states[name].error != "Batch stream was not fully consumed."
+            else name
+            for name in unconsumed
+        )
         raise RuntimeError(f"batch task streams were not fully consumed: {names}")
 
     def _close_batch_streams(self, results: dict[str, object]) -> None:
@@ -389,7 +408,11 @@ class Pipeline:
                 continue
             close = getattr(result, "close", None)
             if callable(close):
-                close()
+                try:
+                    close()
+                except Exception:
+                    # Cleanup must not hide the original error or stop the report.
+                    logger.exception("Could not close batch stream %s", name)
 
     def _execution_order(self) -> list[str]:
         graph = self._build_graph()

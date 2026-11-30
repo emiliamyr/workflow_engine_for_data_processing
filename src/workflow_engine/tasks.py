@@ -94,6 +94,7 @@ def task[**P, R](
         function: Function to wrap.
         name: Optional task name.
         depends_on: Names of prerequisite tasks.
+        batch: Whether the task emits or transforms a stream of batches.
 
     Returns:
         A decorator returning a task wrapper.
