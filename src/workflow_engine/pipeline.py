@@ -82,7 +82,11 @@ class Pipeline:
         }
 
     def batch_jobs(self) -> tuple[str, ...]:
-        """Return the names of tasks that produce or transform batch streams."""
+        """Return the names of tasks that produce or transform batch streams.
+
+        Returns:
+            Names of tasks configured for batch processing.
+        """
         return tuple(name for name, job in self._jobs.items() if job.task_spec.batch)
 
     def run(self) -> dict[str, object]:
@@ -173,6 +177,18 @@ class Pipeline:
         executions: dict[str, asyncio.Task[object]] = {}
 
         async def execute(name: str) -> object:
+            """Execute one task after its dependencies complete.
+
+            Args:
+                name: Name of the task to execute.
+
+            Returns:
+                The task result, or a batch stream for a batch task.
+
+            Raises:
+                asyncio.CancelledError: If task execution is cancelled.
+                Exception: If a dependency or task fails.
+            """
             job = self._jobs[name]
             state = states[name]
             try:
@@ -259,7 +275,12 @@ class Pipeline:
         states: dict[str, _TaskState],
         error: str | None = None,
     ) -> None:
-        """Mark tasks without a final status as skipped."""
+        """Mark tasks without a final status as skipped.
+
+        Args:
+            states: Current execution state for every pipeline task.
+            error: Optional interruption or cancellation description to record.
+        """
         for state in states.values():
             if state.status in ("pending", "running"):
                 state.status = "skipped"
@@ -267,7 +288,15 @@ class Pipeline:
 
     @staticmethod
     async def _execute_async_job(job: Task, *args: object) -> object:
-        """Call a task and await it when it returns an awaitable."""
+        """Call a task and await it when it returns an awaitable.
+
+        Args:
+            job: Task to execute.
+            *args: Results of the task's dependencies.
+
+        Returns:
+            The task's synchronous or awaited result.
+        """
         result = job(*args)
         if inspect.isawaitable(result):
             return await result
@@ -279,6 +308,16 @@ class Pipeline:
         duration_seconds: float,
         states: dict[str, _TaskState],
     ) -> PipelineReport:
+        """Build an immutable report from the pipeline execution state.
+
+        Args:
+            status: Final pipeline status.
+            duration_seconds: Total pipeline execution time.
+            states: Final state of each task.
+
+        Returns:
+            The pipeline report for the completed execution.
+        """
         return PipelineReport(
             status=status,
             duration_seconds=duration_seconds,
@@ -299,6 +338,16 @@ class Pipeline:
         dependency_results: list[object],
         state: _TaskState,
     ) -> Iterator[object]:
+        """Create a tracked batch stream for a batch task.
+
+        Args:
+            job: Batch task to execute.
+            dependency_results: Results from the task's dependencies.
+            state: Mutable execution state for the task.
+
+        Returns:
+            A tracked iterator over the task's result batches.
+        """
         name = job.task_spec.name
         if dependency_results:
             batches = self._map_batches(job, dependency_results[0])
@@ -307,11 +356,34 @@ class Pipeline:
         return self._track_batch_stream(name, batches, state)
 
     def _source_batches(self, job: Task) -> Iterator[object]:
+        """Execute a source batch task and validate its batch stream.
+
+        Args:
+            job: Batch task that has no dependencies.
+
+        Yields:
+            Validated result batches.
+
+        Raises:
+            TypeError: If the task is asynchronous or returns invalid batches.
+        """
         name = job.task_spec.name
         source = self._require_synchronous(job(), name)
         yield from self._iter_batches(source, name)
 
     def _map_batches(self, job: Task, batches: object) -> Iterator[object]:
+        """Apply a batch task to each batch in an upstream stream.
+
+        Args:
+            job: Batch task to execute.
+            batches: Upstream batch stream.
+
+        Yields:
+            The task's result for each input batch.
+
+        Raises:
+            TypeError: If an input or result is not a valid batch.
+        """
         name = job.task_spec.name
         for batch in self._iter_batches(batches, name):
             result = self._require_synchronous(job(batch), name)
@@ -321,6 +393,18 @@ class Pipeline:
 
     @staticmethod
     def _iter_batches(batches: object, name: str) -> Iterator[list[object]]:
+        """Validate and yield batches from an iterable.
+
+        Args:
+            batches: Candidate batch stream.
+            name: Name of the task producing the stream.
+
+        Yields:
+            Validated lists of batch records.
+
+        Raises:
+            TypeError: If the stream or one of its batches is invalid.
+        """
         if not isinstance(batches, Iterable) or isinstance(batches, (str, bytes)):
             raise TypeError(f"batch task '{name}' requires an iterable of batches")
         for batch in batches:
@@ -332,6 +416,18 @@ class Pipeline:
 
     @staticmethod
     def _require_synchronous(result: object, name: str) -> object:
+        """Reject asynchronous results for synchronous batch tasks.
+
+        Args:
+            result: Value returned by a batch task.
+            name: Name of the batch task.
+
+        Returns:
+            The original synchronous result.
+
+        Raises:
+            TypeError: If the result is awaitable.
+        """
         if inspect.isawaitable(result):
             if inspect.iscoroutine(result):
                 result.close()
@@ -344,7 +440,22 @@ class Pipeline:
         batches: Iterable[object],
         state: _TaskState,
     ) -> Iterator[object]:
+        """Wrap a batch stream with task execution tracking.
+
+        Args:
+            name: Name of the batch task.
+            batches: Batch iterator to wrap.
+            state: Mutable execution state for the task.
+
+        Returns:
+            A tracked batch-stream iterator.
+        """
         def track() -> Iterator[object]:
+            """Yield batches while recording execution status and timing.
+
+            Yields:
+                Validated batches produced by the task.
+            """
             state.status = "running"
             logger.info("Starting task %s", name)
             completed = False
@@ -381,6 +492,14 @@ class Pipeline:
         self,
         states: dict[str, _TaskState],
     ) -> None:
+        """Fail if a batch stream was left unconsumed.
+
+        Args:
+            states: Final state of each task.
+
+        Raises:
+            RuntimeError: If one or more batch streams were not consumed.
+        """
         unconsumed = [
             name
             for name, job in self._jobs.items()
@@ -403,6 +522,11 @@ class Pipeline:
         raise RuntimeError(f"batch task streams were not fully consumed: {names}")
 
     def _close_batch_streams(self, results: dict[str, object]) -> None:
+        """Close any batch streams retained in pipeline results.
+
+        Args:
+            results: Task results produced before execution stopped.
+        """
         for name, result in results.items():
             if not self._jobs[name].task_spec.batch:
                 continue
@@ -415,6 +539,14 @@ class Pipeline:
                     logger.exception("Could not close batch stream %s", name)
 
     def _execution_order(self) -> list[str]:
+        """Validate the job graph and return a valid execution order.
+
+        Returns:
+            Task names in dependency order.
+
+        Raises:
+            ValueError: If the graph is cyclic or batch-stream constraints fail.
+        """
         graph = self._build_graph()
         try:
             execution_order = list(nx.topological_sort(graph))

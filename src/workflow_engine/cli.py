@@ -28,6 +28,12 @@ def _loaded_pipeline(path: Path) -> Iterator[Pipeline]:
 
     Yields:
         The pipeline built by the workflow module.
+
+    Raises:
+        FileNotFoundError: If the workflow file does not exist.
+        ImportError: If the workflow module cannot be loaded.
+        AttributeError: If the module does not define ``build_pipeline()``.
+        TypeError: If ``build_pipeline()`` does not return a Pipeline.
     """
     workflow_path = path.resolve()
     if not workflow_path.is_file():
@@ -63,7 +69,11 @@ def _loaded_pipeline(path: Path) -> Iterator[Pipeline]:
 
 
 def _print_graph(pipeline: Pipeline) -> None:
-    """Print the tasks and their direct prerequisite edges."""
+    """Print the tasks and their direct prerequisite edges.
+
+    Args:
+        pipeline: Pipeline whose dependency graph should be displayed.
+    """
     print("Dependency graph:")
     for task_name, dependencies in pipeline.dependency_graph().items():
         if dependencies:
@@ -73,7 +83,14 @@ def _print_graph(pipeline: Pipeline) -> None:
 
 
 def _print_report(pipeline: Pipeline) -> None:
-    """Print the last run's status and per-task execution times."""
+    """Print the last run's status and per-task execution times.
+
+    Args:
+        pipeline: Pipeline whose last execution report should be displayed.
+
+    Raises:
+        RuntimeError: If the pipeline has no execution report.
+    """
     report = pipeline.last_report
     if report is None:
         raise RuntimeError("pipeline has no execution report")
@@ -93,7 +110,15 @@ def _print_report(pipeline: Pipeline) -> None:
 
 
 def _run_pipeline(pipeline: Pipeline) -> int:
-    """Run a pipeline, print its report, and return the process exit code."""
+    """Run a pipeline and print its final report.
+
+    Args:
+        pipeline: Pipeline to execute asynchronously.
+
+    Returns:
+        The process exit code: 0 on success, 1 on execution failure or
+        cancellation, and 130 when execution is interrupted.
+    """
     try:
         asyncio.run(pipeline.run_async())
     except KeyboardInterrupt:
