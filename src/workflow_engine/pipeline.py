@@ -104,46 +104,7 @@ class Pipeline:
         status: PipelineStatus = "failed"
 
         try:
-            for name in execution_order:
-                job = self._jobs[name]
-                dependency_results = [
-                    results[dependency] for dependency in job.task_spec.dependencies
-                ]
-                state = states[name]
-                if job.task_spec.batch:
-                    results[name] = self._batch_task_result(
-                        job,
-                        dependency_results,
-                        state,
-                    )
-                    continue
-
-                state.status = "running"
-                logger.info("Starting task %s", name)
-                task_started_at = time.perf_counter()
-                try:
-                    result = job(*dependency_results)
-                    if inspect.isawaitable(result):
-                        if inspect.iscoroutine(result):
-                            result.close()
-                        raise TypeError(
-                            f"task '{name}' is asynchronous; use run_async()",
-                        )
-                    results[name] = result
-                except Exception as error:
-                    state.status = "failed"
-                    state.error = f"{type(error).__name__}: {error}"
-                    logger.exception("Task %s failed", name)
-                    raise
-                else:
-                    state.status = "succeeded"
-                    logger.info(
-                        "Finished task %s in %.3f seconds",
-                        name,
-                        time.perf_counter() - task_started_at,
-                    )
-                finally:
-                    state.duration_seconds = time.perf_counter() - task_started_at
+            self._execute_sync_jobs(execution_order, states, results)
             self._ensure_batch_streams_consumed(states)
             status = "succeeded"
             return results
@@ -176,84 +137,14 @@ class Pipeline:
         interruption_error: str | None = None
         executions: dict[str, asyncio.Task[object]] = {}
 
-        async def execute(name: str) -> object:
-            """Execute one task after its dependencies complete.
-
-            Args:
-                name: Name of the task to execute.
-
-            Returns:
-                The task result, or a batch stream for a batch task.
-
-            Raises:
-                asyncio.CancelledError: If task execution is cancelled.
-                Exception: If a dependency or task fails.
-            """
-            job = self._jobs[name]
-            state = states[name]
-            try:
-                dependency_results = await asyncio.gather(
-                    *(
-                        executions[dependency]
-                        for dependency in job.task_spec.dependencies
-                    ),
-                )
-            except asyncio.CancelledError:
-                state.status = "skipped"
-                state.error = "A dependency was cancelled."
-                raise
-            except Exception as error:
-                state.status = "skipped"
-                state.error = f"Dependency failed: {type(error).__name__}: {error}"
-                logger.warning("Skipping task %s because a dependency failed", name)
-                raise
-
-            if job.task_spec.batch:
-                result = self._batch_task_result(job, dependency_results, state)
-                results[name] = result
-                return result
-
-            state.status = "running"
-            logger.info("Starting task %s", name)
-            task_started_at = time.perf_counter()
-            try:
-                result = await self._execute_async_job(job, *dependency_results)
-            except asyncio.CancelledError:
-                state.status = "skipped"
-                state.error = "Task execution was cancelled."
-                raise
-            except Exception as error:
-                state.status = "failed"
-                state.error = f"{type(error).__name__}: {error}"
-                logger.exception("Task %s failed", name)
-                raise
-            else:
-                results[name] = result
-                state.status = "succeeded"
-                logger.info(
-                    "Finished task %s in %.3f seconds",
-                    name,
-                    time.perf_counter() - task_started_at,
-                )
-                return result
-            finally:
-                state.duration_seconds = time.perf_counter() - task_started_at
-
         try:
-            executions = {
-                name: asyncio.create_task(execute(name), name=name)
-                for name in execution_order
-            }
-            outcomes = await asyncio.gather(
-                *executions.values(),
-                return_exceptions=True,
+            outcomes = await self._execute_async_jobs(
+                execution_order,
+                executions,
+                states,
+                results,
             )
-            for name, outcome in zip(execution_order, outcomes, strict=True):
-                if states[name].status == "failed":
-                    if isinstance(outcome, BaseException):
-                        raise outcome
-                if isinstance(outcome, asyncio.CancelledError):
-                    raise outcome
+            self._raise_async_failures(execution_order, states, outcomes)
             self._ensure_batch_streams_consumed(states)
             status = "succeeded"
             return results
@@ -261,14 +152,281 @@ class Pipeline:
             interruption_error = "Pipeline execution was cancelled."
             raise
         finally:
-            if status == "failed":
-                self._close_batch_streams(results)
-                self._skip_unfinished(states, interruption_error)
-            self.last_report = self._make_report(
+            self._finish_async_run(
                 status,
-                time.perf_counter() - started_at,
+                started_at,
                 states,
+                results,
+                interruption_error,
             )
+
+    def _finish_async_run(
+        self,
+        status: PipelineStatus,
+        started_at: float,
+        states: dict[str, _TaskState],
+        results: dict[str, object],
+        interruption_error: str | None,
+    ) -> None:
+        """Close streams and record the final asynchronous pipeline report.
+
+        Args:
+            status: Final pipeline status.
+            started_at: Monotonic start time.
+            states: Final state of each task.
+            results: Results retained when execution stopped.
+            interruption_error: Optional cancellation or interruption description.
+        """
+        if status == "failed":
+            self._close_batch_streams(results)
+            self._skip_unfinished(states, interruption_error)
+        self.last_report = self._make_report(
+            status,
+            time.perf_counter() - started_at,
+            states,
+        )
+
+    def _execute_sync_jobs(
+        self,
+        execution_order: list[str],
+        states: dict[str, _TaskState],
+        results: dict[str, object],
+    ) -> None:
+        """Execute all synchronous jobs in dependency order.
+
+        Args:
+            execution_order: Task names in dependency order.
+            states: Mutable execution states keyed by task name.
+            results: Shared results keyed by task name.
+        """
+        for name in execution_order:
+            job = self._jobs[name]
+            dependency_results = [
+                results[dependency] for dependency in job.task_spec.dependencies
+            ]
+            state = states[name]
+            if job.task_spec.batch:
+                results[name] = self._batch_task_result(
+                    job,
+                    dependency_results,
+                    state,
+                )
+                continue
+            results[name] = self._run_sync_job(job, dependency_results, state)
+
+    def _run_sync_job(
+        self,
+        job: Task,
+        dependency_results: list[object],
+        state: _TaskState,
+    ) -> object:
+        """Execute one synchronous task and record its timing and status.
+
+        Args:
+            job: Task to execute.
+            dependency_results: Results from prerequisite tasks.
+            state: Mutable execution state for the task.
+
+        Returns:
+            The task result.
+
+        Raises:
+            TypeError: If the task is asynchronous.
+            Exception: If the task function raises.
+        """
+        name = job.task_spec.name
+        state.status = "running"
+        logger.info("Starting task %s", name)
+        started_at = time.perf_counter()
+        try:
+            result = job(*dependency_results)
+            if inspect.isawaitable(result):
+                if inspect.iscoroutine(result):
+                    result.close()
+                raise TypeError(f"task '{name}' is asynchronous; use run_async()")
+            state.status = "succeeded"
+            logger.info(
+                "Finished task %s in %.3f seconds",
+                name,
+                time.perf_counter() - started_at,
+            )
+            return result
+        except Exception as error:
+            state.status = "failed"
+            state.error = f"{type(error).__name__}: {error}"
+            logger.exception("Task %s failed", name)
+            raise
+        finally:
+            state.duration_seconds = time.perf_counter() - started_at
+
+    async def _execute_async_jobs(
+        self,
+        execution_order: list[str],
+        executions: dict[str, asyncio.Task[object]],
+        states: dict[str, _TaskState],
+        results: dict[str, object],
+    ) -> tuple[object, ...]:
+        """Start and gather independent asynchronous task executions.
+
+        Args:
+            execution_order: Task names in dependency order.
+            executions: Destination mapping for running task executions.
+            states: Mutable execution states keyed by task name.
+            results: Shared results keyed by task name.
+
+        Returns:
+            Outcomes gathered for each task.
+        """
+        for name in execution_order:
+            executions[name] = asyncio.create_task(
+                self._execute_async_task(name, executions, states, results),
+                name=name,
+            )
+        outcomes = await asyncio.gather(
+            *executions.values(),
+            return_exceptions=True,
+        )
+        return tuple(outcomes)
+
+    async def _execute_async_task(
+        self,
+        name: str,
+        executions: dict[str, asyncio.Task[object]],
+        states: dict[str, _TaskState],
+        results: dict[str, object],
+    ) -> object:
+        """Execute one task after all of its dependencies complete.
+
+        Args:
+            name: Name of the task to execute.
+            executions: Dependency tasks keyed by task name.
+            states: Mutable execution states keyed by task name.
+            results: Results collected from completed tasks.
+
+        Returns:
+            The task result or batch stream.
+        """
+        job = self._jobs[name]
+        state = states[name]
+        dependency_results = await self._await_dependencies(
+            job,
+            executions,
+            state,
+        )
+        if job.task_spec.batch:
+            result = self._batch_task_result(job, dependency_results, state)
+            results[name] = result
+            return result
+        return await self._run_async_job(job, dependency_results, state, results)
+
+    @staticmethod
+    async def _await_dependencies(
+        job: Task,
+        executions: dict[str, asyncio.Task[object]],
+        state: _TaskState,
+    ) -> list[object]:
+        """Await a task's dependencies and record dependency failures.
+
+        Args:
+            job: Task whose dependencies should be awaited.
+            executions: Running task executions keyed by name.
+            state: Mutable execution state for the dependent task.
+
+        Returns:
+            Dependency results in declaration order.
+
+        Raises:
+            asyncio.CancelledError: If the dependency wait is cancelled.
+            Exception: If a dependency fails.
+        """
+        try:
+            return list(
+                await asyncio.gather(
+                    *(
+                        executions[dependency]
+                        for dependency in job.task_spec.dependencies
+                    ),
+                )
+            )
+        except asyncio.CancelledError:
+            state.status = "skipped"
+            state.error = "A dependency was cancelled."
+            raise
+        except Exception as error:
+            state.status = "skipped"
+            state.error = f"Dependency failed: {type(error).__name__}: {error}"
+            logger.warning(
+                "Skipping task %s because a dependency failed",
+                job.task_spec.name,
+            )
+            raise
+
+    async def _run_async_job(
+        self,
+        job: Task,
+        dependency_results: list[object],
+        state: _TaskState,
+        results: dict[str, object],
+    ) -> object:
+        """Execute one non-batch task asynchronously and record it.
+
+        Args:
+            job: Task to execute.
+            dependency_results: Results from prerequisite tasks.
+            state: Mutable execution state for the task.
+            results: Results collected for the pipeline.
+
+        Returns:
+            The task result.
+        """
+        name = job.task_spec.name
+        state.status = "running"
+        logger.info("Starting task %s", name)
+        started_at = time.perf_counter()
+        try:
+            result = await self._execute_async_job(job, *dependency_results)
+        except asyncio.CancelledError:
+            state.status = "skipped"
+            state.error = "Task execution was cancelled."
+            raise
+        except Exception as error:
+            state.status = "failed"
+            state.error = f"{type(error).__name__}: {error}"
+            logger.exception("Task %s failed", name)
+            raise
+        else:
+            results[name] = result
+            state.status = "succeeded"
+            logger.info(
+                "Finished task %s in %.3f seconds",
+                name,
+                time.perf_counter() - started_at,
+            )
+            return result
+        finally:
+            state.duration_seconds = time.perf_counter() - started_at
+
+    @staticmethod
+    def _raise_async_failures(
+        execution_order: list[str],
+        states: dict[str, _TaskState],
+        outcomes: tuple[object, ...] | list[object],
+    ) -> None:
+        """Raise the first failed or cancelled asynchronous task.
+
+        Args:
+            execution_order: Dependency-ordered task names.
+            states: Final state of each task.
+            outcomes: Gathered task outcomes.
+
+        Raises:
+            BaseException: A task failure or cancellation.
+        """
+        for name, outcome in zip(execution_order, outcomes, strict=True):
+            if states[name].status == "failed" and isinstance(outcome, BaseException):
+                raise outcome
+            if isinstance(outcome, asyncio.CancelledError):
+                raise outcome
 
     @staticmethod
     def _skip_unfinished(
@@ -450,43 +608,58 @@ class Pipeline:
         Returns:
             A tracked batch-stream iterator.
         """
+
         def track() -> Iterator[object]:
-            """Yield batches while recording execution status and timing.
-
-            Yields:
-                Validated batches produced by the task.
-            """
-            state.status = "running"
-            logger.info("Starting task %s", name)
-            completed = False
-            active_seconds = 0.0
-            iterator = iter(batches)
-            try:
-                while True:
-                    step_started_at = time.perf_counter()
-                    try:
-                        batch = next(iterator)
-                    except StopIteration:
-                        active_seconds += time.perf_counter() - step_started_at
-                        break
-                    active_seconds += time.perf_counter() - step_started_at
-                    yield batch
-
-                completed = True
-                state.status = "succeeded"
-                logger.info("Finished task %s in %.3f seconds", name, active_seconds)
-            except Exception as error:
-                state.status = "failed"
-                state.error = f"{type(error).__name__}: {error}"
-                logger.exception("Task %s failed", name)
-                raise
-            finally:
-                state.duration_seconds = active_seconds
-                if not completed and state.status == "running":
-                    state.status = "failed"
-                    state.error = "Batch stream was not fully consumed."
+            """Yield a tracked batch stream."""
+            yield from Pipeline._consume_tracked_batches(name, batches, state)
 
         return track()
+
+    @staticmethod
+    def _consume_tracked_batches(
+        name: str,
+        batches: Iterable[object],
+        state: _TaskState,
+    ) -> Iterator[object]:
+        """Consume a batch stream while recording timing and status.
+
+        Args:
+            name: Name of the batch task.
+            batches: Batch iterator to consume.
+            state: Mutable execution state for the task.
+
+        Yields:
+            Validated batches produced by the task.
+        """
+        state.status = "running"
+        logger.info("Starting task %s", name)
+        completed = False
+        active_seconds = 0.0
+        iterator = iter(batches)
+        try:
+            while True:
+                step_started_at = time.perf_counter()
+                try:
+                    batch = next(iterator)
+                except StopIteration:
+                    active_seconds += time.perf_counter() - step_started_at
+                    break
+                active_seconds += time.perf_counter() - step_started_at
+                yield batch
+
+            completed = True
+            state.status = "succeeded"
+            logger.info("Finished task %s in %.3f seconds", name, active_seconds)
+        except Exception as error:
+            state.status = "failed"
+            state.error = f"{type(error).__name__}: {error}"
+            logger.exception("Task %s failed", name)
+            raise
+        finally:
+            state.duration_seconds = active_seconds
+            if not completed and state.status == "running":
+                state.status = "failed"
+                state.error = "Batch stream was not fully consumed."
 
     def _ensure_batch_streams_consumed(
         self,

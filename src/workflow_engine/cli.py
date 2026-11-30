@@ -15,6 +15,61 @@ from workflow_engine import Pipeline
 logger = logging.getLogger(__name__)
 
 
+def _load_workflow_module(
+    workflow_path: Path,
+) -> tuple[ModuleType, str, str]:
+    """Load a workflow module from a Python file.
+
+    Args:
+        workflow_path: Resolved Python file to load.
+
+    Returns:
+        The loaded module, its containing directory, and temporary module name.
+
+    Raises:
+        FileNotFoundError: If the workflow file does not exist.
+        ImportError: If the module specification cannot be created or loaded.
+    """
+    if not workflow_path.is_file():
+        raise FileNotFoundError(f"workflow file does not exist: {workflow_path}")
+
+    module_name = f"_workflow_engine_workflow_{workflow_path.stem}"
+    spec = importlib.util.spec_from_file_location(module_name, workflow_path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"could not load workflow file: {workflow_path}")
+
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = module
+    spec.loader.exec_module(module)
+    return module, str(workflow_path.parent), module_name
+
+
+def _build_pipeline(module: ModuleType, workflow_path: Path) -> Pipeline:
+    """Build and validate a pipeline from a workflow module.
+
+    Args:
+        module: Loaded workflow module.
+        workflow_path: Workflow file used in error messages.
+
+    Returns:
+        The pipeline returned by the workflow module.
+
+    Raises:
+        AttributeError: If the module has no callable ``build_pipeline``.
+        TypeError: If the builder result is not a Pipeline.
+    """
+    build_pipeline = getattr(module, "build_pipeline", None)
+    if not callable(build_pipeline):
+        raise AttributeError(
+            f"workflow module must define build_pipeline(): {workflow_path}",
+        )
+
+    pipeline = build_pipeline()
+    if not isinstance(pipeline, Pipeline):
+        raise TypeError("build_pipeline() must return a Pipeline")
+    return pipeline
+
+
 @contextmanager
 def _loaded_pipeline(path: Path) -> Iterator[Pipeline]:
     """Load a pipeline returned by a workflow module's ``build_pipeline``.
@@ -36,31 +91,12 @@ def _loaded_pipeline(path: Path) -> Iterator[Pipeline]:
         TypeError: If ``build_pipeline()`` does not return a Pipeline.
     """
     workflow_path = path.resolve()
-    if not workflow_path.is_file():
-        raise FileNotFoundError(f"workflow file does not exist: {workflow_path}")
-
-    module_name = f"_workflow_engine_workflow_{workflow_path.stem}"
-    spec = importlib.util.spec_from_file_location(module_name, workflow_path)
-    if spec is None or spec.loader is None:
-        raise ImportError(f"could not load workflow file: {workflow_path}")
-
-    module: ModuleType = importlib.util.module_from_spec(spec)
     workflow_directory = str(workflow_path.parent)
-    sys.modules[module_name] = module
+    module_name = f"_workflow_engine_workflow_{workflow_path.stem}"
     sys.path.insert(0, workflow_directory)
     try:
-        spec.loader.exec_module(module)
-
-        build_pipeline = getattr(module, "build_pipeline", None)
-        if not callable(build_pipeline):
-            raise AttributeError(
-                f"workflow module must define build_pipeline(): {workflow_path}",
-            )
-
-        pipeline = build_pipeline()
-        if not isinstance(pipeline, Pipeline):
-            raise TypeError("build_pipeline() must return a Pipeline")
-        yield pipeline
+        module, _, _ = _load_workflow_module(workflow_path)
+        yield _build_pipeline(module, workflow_path)
     finally:
         # The workflow may have changed sys.path, so remove our entry by value.
         if workflow_directory in sys.path:
@@ -139,14 +175,11 @@ def _run_pipeline(pipeline: Pipeline) -> int:
     return exit_code
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    """Run a workflow CLI command.
-
-    Args:
-        argv: Optional command-line arguments, primarily for testing.
+def _create_argument_parser() -> argparse.ArgumentParser:
+    """Create the workflow engine command-line parser.
 
     Returns:
-        The process exit code.
+        Configured argument parser.
     """
     parser = argparse.ArgumentParser(prog="workflow-engine")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -163,13 +196,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             type=Path,
             help="Python file defining build_pipeline()",
         )
-    args = parser.parse_args(argv)
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(levelname)s %(message)s",
-        stream=sys.stdout,
-    )
+    return parser
 
+
+def _execute_command(args: argparse.Namespace) -> int:
+    """Execute a parsed CLI command.
+
+    Args:
+        args: Parsed command-line arguments.
+
+    Returns:
+        The process exit code.
+    """
     try:
         with _loaded_pipeline(args.workflow) as pipeline:
             _print_graph(pipeline)
@@ -179,6 +217,24 @@ def main(argv: Sequence[str] | None = None) -> int:
     except Exception:
         logger.exception("Could not prepare workflow")
         return 2
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Run a workflow CLI command.
+
+    Args:
+        argv: Optional command-line arguments, primarily for testing.
+
+    Returns:
+        The process exit code.
+    """
+    args = _create_argument_parser().parse_args(argv)
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(levelname)s %(message)s",
+        stream=sys.stdout,
+    )
+    return _execute_command(args)
 
 
 if __name__ == "__main__":
