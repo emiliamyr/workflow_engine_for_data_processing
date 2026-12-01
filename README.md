@@ -6,7 +6,7 @@ pipelines.
 The project currently provides tested base pipeline components, task metadata,
 retry and latency utilities, and a dependency-aware pipeline.
 
-## Planned Features
+## Features
 
 - Extract, transform, and load components.
 - Dependency-aware directed acyclic graph (DAG) execution.
@@ -40,7 +40,8 @@ retry and latency utilities, and a dependency-aware pipeline.
 │   ├── csv_pipeline.py      # CSV pipeline example
 │   ├── pipeline.py          # Dependency-aware pipeline example
 │   ├── sqlite_pipeline.py   # SQLite pipeline example
-│   └── utilities.py         # Retry and latency decorators example
+│   ├── utilities.py         # Retry and latency decorators example
+│   └── workflow_engine_tutorial_en.ipynb  # Package tutorial notebook
 ├── src/
 │   └── workflow_engine/
 │       ├── __init__.py       # Package entry point
@@ -157,8 +158,8 @@ when the workflow cannot be loaded or its graph is invalid, and `130` after
 Ctrl+C. Ctrl+C takes effect at the next `await`, so a long synchronous task is
 not stopped by the first key press.
 
-The notebooks in `examples/` (a tutorial in Polish and English, and an English
-presentation) need Jupyter, which is not a project dependency:
+The tutorial notebook, `examples/workflow_engine_tutorial_en.ipynb`, needs
+Jupyter, which is not a project dependency:
 
 ```bash
 uv run --with jupyter jupyter lab examples
@@ -262,6 +263,10 @@ duration, and error (if any). If the graph is invalid, no task runs and
 `last_report` is `None`. `pipeline.dependency_graph()` returns each task's
 direct prerequisites.
 
+When a task fails, `run()` stops immediately. `run_async()` skips only the tasks
+that depend on the failed one; independent tasks still run to completion. It
+then raises the error of the first failed task in dependency order.
+
 ```python
 from collections.abc import Iterable, Iterator
 
@@ -332,10 +337,10 @@ classes. Add batch-oriented processing based on generators and `yield`.
 The current implementation includes in-memory components and a tested manual
 pipeline.
 
-### 2. Dependency-Aware Pipeline
+### 2. Dependency-Aware Pipeline — Complete
 
-Complete: add `@task`, `Pipeline.add()`, dependency graph construction, DAG
-validation, topological execution, and result passing between dependent jobs.
+Add `@task`, `Pipeline.add()`, dependency graph construction, DAG validation,
+topological execution, and result passing between dependent jobs.
 
 ### 3. Data Components — Complete
 
@@ -346,15 +351,15 @@ and JSON or database loaders. These components are available from the
 The CSV extractor and JSON loader default to UTF-8; pass `encoding` to either
 component when a different encoding is needed.
 
-### 4. Workflow Engine
+### 4. Workflow Engine — Complete
 
-Complete: integrate the existing extract-transform-load components into task
+Integrate the existing extract-transform-load components into task
 workflows, expose the dependency graph, run independent tasks concurrently
 through `asyncio`, and report per-task and pipeline execution metrics.
 
-### 5. Testing and CLI Demo
+### 5. Testing and CLI Demo — Complete
 
-Complete: test graph execution, concurrency, failures, metrics, and CLI behavior
+Test graph execution, concurrency, failures, metrics, and CLI behavior
 with `pytest`. The CLI runs Python workflow modules and displays the dependency
 graph, task logs, execution times, and pipeline status.
 

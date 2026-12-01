@@ -1,5 +1,7 @@
 """Example workflow module for the command-line interface."""
 
+from collections.abc import Iterable, Iterator
+
 from workflow_engine import (
     CleanRecordsTransformer,
     InMemoryExtractor,
@@ -11,35 +13,31 @@ from workflow_engine import (
 from workflow_engine.base import Batch, Record
 
 
-@task
-def extract() -> list[Batch]:
+@task(batch=True)
+def extract() -> Iterator[Batch]:
     """Extract sample records in batches."""
-    return list(
-        InMemoryExtractor(
-            [
-                {"name": " Ada ", "role": " engineer "},
-                {"name": "Grace", "role": " scientist "},
-            ],
-        ).extract(batch_size=1),
-    )
+    yield from InMemoryExtractor(
+        [
+            {"name": " Ada ", "role": " engineer "},
+            {"name": "Grace", "role": " scientist "},
+        ],
+    ).extract(batch_size=1)
 
 
-@task(depends_on=("extract",))
-def clean(batches: list[Batch]) -> list[Batch]:
-    """Clean extracted records."""
-    transformer = CleanRecordsTransformer()
-    return [transformer.transform(batch) for batch in batches]
+@task(batch=True, depends_on=("extract",))
+def clean(batch: Batch) -> Batch:
+    """Clean one batch of extracted records."""
+    return CleanRecordsTransformer().transform(batch)
 
 
-@task(depends_on=("clean",))
-def select(batches: list[Batch]) -> list[Batch]:
+@task(batch=True, depends_on=("clean",))
+def select(batch: Batch) -> Batch:
     """Select fields to include in the output."""
-    transformer = SelectColumnsTransformer(["name"])
-    return [transformer.transform(batch) for batch in batches]
+    return SelectColumnsTransformer(["name"]).transform(batch)
 
 
 @task(depends_on=("select",))
-def load(batches: list[Batch]) -> list[Record]:
+def load(batches: Iterable[Batch]) -> list[Record]:
     """Collect all records into the final result."""
     return ListLoader().load(batches)
 

@@ -10,7 +10,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from types import ModuleType
 
-from workflow_engine import Pipeline
+from workflow_engine import Pipeline, PipelineReport
 
 logger = logging.getLogger(__name__)
 
@@ -118,19 +118,12 @@ def _print_graph(pipeline: Pipeline) -> None:
             print(f"  {task_name} (start)")
 
 
-def _print_report(pipeline: Pipeline) -> None:
-    """Print the last run's status and per-task execution times.
+def _print_report(report: PipelineReport) -> None:
+    """Print a run's status and per-task execution times.
 
     Args:
-        pipeline: Pipeline whose last execution report should be displayed.
-
-    Raises:
-        RuntimeError: If the pipeline has no execution report.
+        report: Execution report to display.
     """
-    report = pipeline.last_report
-    if report is None:
-        raise RuntimeError("pipeline has no execution report")
-
     print(
         f"Pipeline {report.status} in {report.duration_seconds:.3f} seconds",
     )
@@ -163,14 +156,15 @@ def _run_pipeline(pipeline: Pipeline) -> int:
     except asyncio.CancelledError:
         logger.error("Workflow execution was cancelled")
         exit_code = 1
-    except Exception:
-        logger.exception("Workflow execution failed")
+    except Exception as error:
+        # The pipeline has already logged the traceback of a failed task.
+        logger.error("Workflow execution failed: %s: %s", type(error).__name__, error)
         exit_code = 1
     else:
         exit_code = 0
 
     if pipeline.last_report is not None:
-        _print_report(pipeline)
+        _print_report(pipeline.last_report)
     return exit_code
 
 
@@ -182,14 +176,11 @@ def _create_argument_parser() -> argparse.ArgumentParser:
     """
     parser = argparse.ArgumentParser(prog="workflow-engine")
     commands = parser.add_subparsers(dest="command", required=True)
-    for command in ("graph", "run"):
-        command_parser = commands.add_parser(
-            command,
-            help=(
-                f"{'show the dependency graph for' if command == 'graph' else 'run'} "
-                "a workflow"
-            ),
-        )
+    for command, help_text in (
+        ("graph", "show the dependency graph for a workflow"),
+        ("run", "run a workflow"),
+    ):
+        command_parser = commands.add_parser(command, help=help_text)
         command_parser.add_argument(
             "workflow",
             type=Path,
@@ -234,7 +225,3 @@ def main(argv: Sequence[str] | None = None) -> int:
         stream=sys.stdout,
     )
     return _execute_command(args)
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

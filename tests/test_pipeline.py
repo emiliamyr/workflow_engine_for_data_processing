@@ -590,3 +590,58 @@ async def test_run_async_reports_cancellation_while_stream_runs_in_thread() -> N
 
     assert pipeline.last_report is not None
     assert pipeline.last_report.status == "failed"
+
+
+def test_batch_consumer_of_regular_task_reports_the_real_problem() -> None:
+    pipeline = Pipeline()
+
+    @task
+    def config() -> int:
+        return 1
+
+    @task(batch=True, depends_on=("config",))
+    def transform(batch: Batch) -> Batch:
+        return batch
+
+    @task(depends_on=("config",))
+    def other(value: int) -> int:
+        return value
+
+    for job in (config, transform, other):
+        pipeline.add(job)
+
+    with pytest.raises(ValueError, match="'transform' must depend on a batch task"):
+        pipeline.run()
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+def test_stream_abandoned_by_failing_sink_is_not_reported_as_failed(
+    use_async: bool,
+) -> None:
+    pipeline = Pipeline()
+
+    @task(batch=True)
+    def extract() -> Iterator[Batch]:
+        yield [{"value": 1}]
+        yield [{"value": 2}]
+
+    @task(depends_on=("extract",))
+    def sink(batches: Iterable[Batch]) -> None:
+        next(iter(batches))
+        raise ValueError("sink failed")
+
+    pipeline.add(extract)
+    pipeline.add(sink)
+
+    with pytest.raises(ValueError, match="sink failed"):
+        if use_async:
+            asyncio.run(pipeline.run_async())
+        else:
+            pipeline.run()
+
+    assert pipeline.last_report is not None
+    reports = {report.name: report for report in pipeline.last_report.tasks}
+    assert reports["extract"].status == "skipped"
+    assert reports["extract"].error is None
+    assert reports["extract"].duration_seconds is not None
+    assert reports["sink"].status == "failed"

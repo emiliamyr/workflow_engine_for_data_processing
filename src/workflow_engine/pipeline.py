@@ -596,6 +596,9 @@ class Pipeline:
     ) -> Iterator[object]:
         """Consume a batch stream while recording timing and status.
 
+        A stream that is abandoned before its end keeps the ``running`` status.
+        The pipeline then decides whether it failed or was skipped.
+
         Args:
             name: Name of the batch task.
             batches: Batch iterator to consume.
@@ -606,7 +609,6 @@ class Pipeline:
         """
         state.status = "running"
         logger.info("Starting task %s", name)
-        completed = False
         active_seconds = 0.0
         iterator = iter(batches)
         try:
@@ -615,12 +617,11 @@ class Pipeline:
                 try:
                     batch = next(iterator)
                 except StopIteration:
-                    active_seconds += time.perf_counter() - step_started_at
                     break
-                active_seconds += time.perf_counter() - step_started_at
+                finally:
+                    active_seconds += time.perf_counter() - step_started_at
                 yield batch
 
-            completed = True
             state.status = "succeeded"
             logger.info("Finished task %s in %.3f seconds", name, active_seconds)
         except Exception as error:
@@ -630,9 +631,6 @@ class Pipeline:
             raise
         finally:
             state.duration_seconds = active_seconds
-            if not completed and state.status == "running":
-                state.status = "failed"
-                state.error = "Batch stream was not fully consumed."
 
     def _ensure_batch_streams_consumed(
         self,
@@ -646,26 +644,20 @@ class Pipeline:
         Raises:
             RuntimeError: If one or more batch streams were not consumed.
         """
-        unconsumed = [
-            name
-            for name, job in self._jobs.items()
-            if job.task_spec.batch and states[name].status != "succeeded"
-        ]
-        if not unconsumed:
-            return
-
-        for name in unconsumed:
+        unconsumed: list[str] = []
+        for name, job in self._jobs.items():
             state = states[name]
-            if state.status in ("pending", "running"):
+            if not job.task_spec.batch or state.status == "succeeded":
+                continue
+            if state.error is None:
                 state.status = "failed"
                 state.error = "Batch stream was not fully consumed."
-        names = ", ".join(
-            f"{name} ({states[name].error})"
-            if states[name].error != "Batch stream was not fully consumed."
-            else name
-            for name in unconsumed
-        )
-        raise RuntimeError(f"batch task streams were not fully consumed: {names}")
+                unconsumed.append(name)
+            else:
+                unconsumed.append(f"{name} ({state.error})")
+        if unconsumed:
+            names = ", ".join(unconsumed)
+            raise RuntimeError(f"batch task streams were not fully consumed: {names}")
 
     def _close_batch_streams(self, results: dict[str, object]) -> None:
         """Close any batch streams retained in pipeline results.
@@ -698,9 +690,6 @@ class Pipeline:
         except nx.NetworkXUnfeasible:
             raise ValueError("pipeline dependencies must be acyclic") from None
         for name in execution_order:
-            downstream_is_batch = any(
-                self._jobs[child].task_spec.batch for child in graph.successors(name)
-            )
             job = self._jobs[name]
             if job.task_spec.batch and job.task_spec.dependencies:
                 dependency = job.task_spec.dependencies[0]
@@ -708,9 +697,7 @@ class Pipeline:
                     raise ValueError(
                         f"batch task '{name}' must depend on a batch task",
                     )
-            if (job.task_spec.batch or downstream_is_batch) and graph.out_degree(
-                name
-            ) != 1:
+            if job.task_spec.batch and graph.out_degree(name) != 1:
                 raise ValueError(
                     f"batch stream from job '{name}' must have exactly one "
                     "downstream consumer",

@@ -93,7 +93,8 @@ def build_pipeline():
         assert main(["run", str(workflow)]) == 1
 
     assert "Pipeline failed" in capsys.readouterr().out
-    assert "Workflow execution failed" in caplog.text
+    assert "Workflow execution failed: ValueError: broken task" in caplog.text
+    assert sum(record.exc_info is not None for record in caplog.records) == 1
 
 
 def test_cli_rejects_workflow_without_builder(
