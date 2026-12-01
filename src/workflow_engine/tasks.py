@@ -1,15 +1,10 @@
 """Task wrappers and task decorators."""
 
-from __future__ import annotations
-
 import functools
 import inspect
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import ParamSpec, TypeVar, overload
-
-P = ParamSpec("P")
-R = TypeVar("R")
+from typing import overload
 
 
 @dataclass(frozen=True, slots=True)

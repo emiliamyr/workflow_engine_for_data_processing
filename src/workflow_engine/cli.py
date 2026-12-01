@@ -15,16 +15,18 @@ from workflow_engine import Pipeline
 logger = logging.getLogger(__name__)
 
 
-def _load_workflow_module(
-    workflow_path: Path,
-) -> tuple[ModuleType, str, str]:
+def _load_workflow_module(workflow_path: Path, module_name: str) -> ModuleType:
     """Load a workflow module from a Python file.
+
+    The module is registered in ``sys.modules`` before it is executed. The
+    caller is responsible for removing it.
 
     Args:
         workflow_path: Resolved Python file to load.
+        module_name: Name under which the module is registered.
 
     Returns:
-        The loaded module, its containing directory, and temporary module name.
+        The loaded module.
 
     Raises:
         FileNotFoundError: If the workflow file does not exist.
@@ -33,7 +35,6 @@ def _load_workflow_module(
     if not workflow_path.is_file():
         raise FileNotFoundError(f"workflow file does not exist: {workflow_path}")
 
-    module_name = f"_workflow_engine_workflow_{workflow_path.stem}"
     spec = importlib.util.spec_from_file_location(module_name, workflow_path)
     if spec is None or spec.loader is None:
         raise ImportError(f"could not load workflow file: {workflow_path}")
@@ -41,7 +42,7 @@ def _load_workflow_module(
     module = importlib.util.module_from_spec(spec)
     sys.modules[module_name] = module
     spec.loader.exec_module(module)
-    return module, str(workflow_path.parent), module_name
+    return module
 
 
 def _build_pipeline(module: ModuleType, workflow_path: Path) -> Pipeline:
@@ -95,10 +96,9 @@ def _loaded_pipeline(path: Path) -> Iterator[Pipeline]:
     module_name = f"_workflow_engine_workflow_{workflow_path.stem}"
     sys.path.insert(0, workflow_directory)
     try:
-        module, _, _ = _load_workflow_module(workflow_path)
+        module = _load_workflow_module(workflow_path, module_name)
         yield _build_pipeline(module, workflow_path)
     finally:
-        # The workflow may have changed sys.path, so remove our entry by value.
         if workflow_directory in sys.path:
             sys.path.remove(workflow_directory)
         sys.modules.pop(module_name, None)
@@ -169,7 +169,6 @@ def _run_pipeline(pipeline: Pipeline) -> int:
     else:
         exit_code = 0
 
-    # There is no report if the pipeline was interrupted before it started.
     if pipeline.last_report is not None:
         _print_report(pipeline)
     return exit_code

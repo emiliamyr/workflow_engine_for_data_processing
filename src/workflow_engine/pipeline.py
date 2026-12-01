@@ -1,7 +1,5 @@
 """Dependency-aware execution of decorated workflow jobs."""
 
-from __future__ import annotations
-
 import asyncio
 import inspect
 import logging
@@ -18,6 +16,7 @@ logger = logging.getLogger(__name__)
 
 TaskStatus = Literal["pending", "running", "succeeded", "failed", "skipped"]
 PipelineStatus = Literal["succeeded", "failed"]
+type _JobGraph = nx.DiGraph[str]
 
 
 @dataclass(frozen=True, slots=True)
@@ -135,12 +134,10 @@ class Pipeline:
         started_at = time.perf_counter()
         status: PipelineStatus = "failed"
         interruption_error: str | None = None
-        executions: dict[str, asyncio.Task[object]] = {}
 
         try:
             outcomes = await self._execute_async_jobs(
                 execution_order,
-                executions,
                 states,
                 results,
             )
@@ -244,6 +241,12 @@ class Pipeline:
                 if inspect.iscoroutine(result):
                     result.close()
                 raise TypeError(f"task '{name}' is asynchronous; use run_async()")
+        except Exception as error:
+            state.status = "failed"
+            state.error = f"{type(error).__name__}: {error}"
+            logger.exception("Task %s failed", name)
+            raise
+        else:
             state.status = "succeeded"
             logger.info(
                 "Finished task %s in %.3f seconds",
@@ -251,42 +254,35 @@ class Pipeline:
                 time.perf_counter() - started_at,
             )
             return result
-        except Exception as error:
-            state.status = "failed"
-            state.error = f"{type(error).__name__}: {error}"
-            logger.exception("Task %s failed", name)
-            raise
         finally:
             state.duration_seconds = time.perf_counter() - started_at
 
     async def _execute_async_jobs(
         self,
         execution_order: list[str],
-        executions: dict[str, asyncio.Task[object]],
         states: dict[str, _TaskState],
         results: dict[str, object],
-    ) -> tuple[object, ...]:
+    ) -> list[object]:
         """Start and gather independent asynchronous task executions.
 
         Args:
             execution_order: Task names in dependency order.
-            executions: Destination mapping for running task executions.
             states: Mutable execution states keyed by task name.
             results: Shared results keyed by task name.
 
         Returns:
             Outcomes gathered for each task.
         """
+        executions: dict[str, asyncio.Task[object]] = {}
         for name in execution_order:
             executions[name] = asyncio.create_task(
                 self._execute_async_task(name, executions, states, results),
                 name=name,
             )
-        outcomes = await asyncio.gather(
+        return await asyncio.gather(
             *executions.values(),
             return_exceptions=True,
         )
-        return tuple(outcomes)
 
     async def _execute_async_task(
         self,
@@ -410,7 +406,7 @@ class Pipeline:
     def _raise_async_failures(
         execution_order: list[str],
         states: dict[str, _TaskState],
-        outcomes: tuple[object, ...] | list[object],
+        outcomes: list[object],
     ) -> None:
         """Raise the first failed or cancelled asynchronous task.
 
@@ -598,29 +594,6 @@ class Pipeline:
         batches: Iterable[object],
         state: _TaskState,
     ) -> Iterator[object]:
-        """Wrap a batch stream with task execution tracking.
-
-        Args:
-            name: Name of the batch task.
-            batches: Batch iterator to wrap.
-            state: Mutable execution state for the task.
-
-        Returns:
-            A tracked batch-stream iterator.
-        """
-
-        def track() -> Iterator[object]:
-            """Yield a tracked batch stream."""
-            yield from Pipeline._consume_tracked_batches(name, batches, state)
-
-        return track()
-
-    @staticmethod
-    def _consume_tracked_batches(
-        name: str,
-        batches: Iterable[object],
-        state: _TaskState,
-    ) -> Iterator[object]:
         """Consume a batch stream while recording timing and status.
 
         Args:
@@ -708,7 +681,6 @@ class Pipeline:
                 try:
                     close()
                 except Exception:
-                    # Cleanup must not hide the original error or stop the report.
                     logger.exception("Could not close batch stream %s", name)
 
     def _execution_order(self) -> list[str]:
@@ -745,13 +717,13 @@ class Pipeline:
                 )
         return execution_order
 
-    def _build_graph(self) -> nx.DiGraph[str]:
+    def _build_graph(self) -> _JobGraph:
         """Build the dependency graph for registered jobs.
 
         Returns:
             A directed graph of job dependencies.
         """
-        graph: nx.DiGraph[str] = nx.DiGraph()
+        graph: _JobGraph = nx.DiGraph()
         graph.add_nodes_from(self._jobs)
 
         for name, job in self._jobs.items():

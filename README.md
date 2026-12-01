@@ -24,7 +24,8 @@ retry and latency utilities, and a dependency-aware pipeline.
 - `asyncio` for asynchronous execution.
 - `networkx` for dependency graphs.
 - `pytest` for testing.
-- `pandas`, `numpy`, and `polars` for data processing.
+- `pandas`, `numpy`, and `polars` as an optional extra for future data
+  processing.
 
 ## Project Structure
 
@@ -36,6 +37,9 @@ retry and latency utilities, and a dependency-aware pipeline.
 │   ├── basic_pipeline.py    # Manual pipeline example
 │   ├── basic_tasks.py       # Task decorator example
 │   ├── cli_workflow.py      # CLI workflow example
+│   ├── csv_pipeline.py      # CSV pipeline example
+│   ├── pipeline.py          # Dependency-aware pipeline example
+│   ├── sqlite_pipeline.py   # SQLite pipeline example
 │   └── utilities.py         # Retry and latency decorators example
 ├── src/
 │   └── workflow_engine/
@@ -51,6 +55,7 @@ retry and latency utilities, and a dependency-aware pipeline.
 │   ├── test_structure.py     # Project structure test
 │   ├── test_base.py          # Base component tests
 │   ├── test_components.py    # In-memory pipeline tests
+│   ├── test_data.py          # Data component tests
 │   ├── test_decorators.py    # Retry and latency decorator tests
 │   ├── test_pipeline.py      # Pipeline graph and execution tests
 │   ├── test_cli.py           # CLI workflow and graph tests
@@ -63,22 +68,47 @@ retry and latency utilities, and a dependency-aware pipeline.
 
 ## Setup
 
-The project uses Python 3.14, selected through `.python-version`.
+The project requires Git, [uv](https://docs.astral.sh/uv/) for Python and
+dependency management, and optionally [Just](https://just.systems/) for the
+common development commands. Install these tools using the package manager for
+your operating system. Verify that they are available from a new terminal:
+
+```bash
+git --version
+uv --version
+just --version
+```
+
+The project uses Python 3.14, selected through `.python-version`. A system
+Python 3.14 installation is not required: `uv` downloads the required version
+automatically when it is missing. Node.js is not required either; the Pyright
+Python package provides the required tooling.
+
+Clone and set up the project:
+
+```bash
+git clone https://github.com/emiliamyr/workflow_engine_for_data_processing.git
+cd workflow_engine_for_data_processing
+uv sync --all-groups
+```
+
+If Just is installed, the equivalent setup and validation commands are:
 
 ```bash
 just install
+just check
 ```
 
-The `just install` recipe runs `uv sync`, which creates or updates the virtual
-environment and installs the dependencies from `uv.lock`.
-
-To refresh the dependency lockfile manually:
+The `uv sync --all-groups` command creates or updates the virtual environment
+and installs the locked dependencies. To refresh the dependency lockfile:
 
 ```bash
-just lock
+uv lock
 ```
 
-The equivalent direct `uv` commands are `uv sync` and `uv lock`.
+When using Just, run `just lock` instead. The optional `data` extra (`numpy`,
+`pandas`, `polars`) is not used by the current code and is not installed by
+`uv sync --all-groups` or `just install`.
 
 ## Development Commands
 
@@ -87,8 +117,10 @@ The project uses [Just](https://just.systems/) as a command runner:
 ```bash
 just install
 just lock
+just lint
+just typecheck
 just test
-just example
+just check
 just clean
 ```
 
@@ -138,9 +170,10 @@ The CI checks can be run locally with:
 just check
 ```
 
-GitHub Actions runs this command for pushes to `master` and pull requests
-targeting `master`. Successful checks also trigger a SonarCloud scan when the
-`SONAR_TOKEN` repository secret is available.
+GitHub Actions does not run `just check`. The SonarCloud workflow runs on pushes
+to `main` or `master` and on non-draft pull requests. It runs the tests with
+coverage and a SonarCloud scan, but no linting or type checking, so run
+`just check` before pushing.
 
 ## Base Pipeline Components
 
