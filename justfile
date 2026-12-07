@@ -43,5 +43,5 @@ check: lint typecheck test
 
 # Remove generated artifacts, output, and project Python caches
 clean:
-    @powershell -NoProfile -Command 'foreach ($path in @(''.artifacts'', ''output'')) { if (Test-Path -LiteralPath $path -ErrorAction Stop) { Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction Stop } }'
-    @powershell -NoProfile -Command 'Get-ChildItem -LiteralPath src, tests, examples -Directory -Recurse -Filter __pycache__ | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction Stop }'
+    @uv run python -c "import pathlib, shutil; [shutil.rmtree(p) for p in map(pathlib.Path, ('.artifacts', 'output')) if p.exists()]"
+    @uv run python -c "import pathlib, shutil; [shutil.rmtree(p) for root in ('src', 'tests', 'examples') for p in list(pathlib.Path(root).rglob('__pycache__'))]"
