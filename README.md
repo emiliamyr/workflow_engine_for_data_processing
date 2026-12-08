@@ -171,10 +171,10 @@ The CI checks can be run locally with:
 just check
 ```
 
-GitHub Actions does not run `just check`. The SonarCloud workflow runs on pushes
-to `main` or `master` and on non-draft pull requests. It runs the tests with
-coverage and a SonarCloud scan, but no linting or type checking, so run
-`just check` before pushing.
+GitHub Actions runs `uv sync --all-groups`, `just install`, and `just check`
+in a fresh Ubuntu container and on Windows and macOS runners for non-draft
+pull requests. The separate SonarCloud workflow runs tests with coverage and a
+scan on pushes to `main` or `master` and on non-draft pull requests.
 
 ## Base Pipeline Components
 
