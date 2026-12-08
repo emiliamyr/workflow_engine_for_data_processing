@@ -1,14 +1,16 @@
 name: Fresh environment setup
 
 on:
-  push:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
 
 permissions:
   contents: read
 
 jobs:
   setup:
+    if: github.event.pull_request.draft == false
+    name: setup (ubuntu-latest)
     runs-on: ubuntu-latest
     container: ubuntu:24.04
 
@@ -38,6 +40,8 @@ jobs:
           just check
 
   desktop:
+    if: github.event.pull_request.draft == false
+    name: setup (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:

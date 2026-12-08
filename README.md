@@ -172,7 +172,7 @@ just check
 ```
 
 GitHub Actions runs `uv sync --all-groups`, `just install`, and `just check`
-in a fresh Ubuntu container and on Windows and macOS runners on pushes and
+in a fresh Ubuntu container and on Windows and macOS runners for non-draft
 pull requests. The separate SonarCloud workflow runs tests with coverage and a
 scan on pushes to `main` or `master` and on non-draft pull requests.
 
